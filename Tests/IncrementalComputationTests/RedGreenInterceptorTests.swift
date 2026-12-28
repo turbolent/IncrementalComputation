@@ -163,6 +163,47 @@ struct RedGreenInterceptorTests {
         }
     }
 
+    private enum HashProbe: Int, Query {
+        case parent
+        case child
+
+        @TaskLocal static var checkingCacheHit: Bool?
+
+        func hash(into hasher: inout Hasher) {
+            if self == HashProbe.child && HashProbe.checkingCacheHit == true {
+                Issue.record("A cache hit rehashed the child query")
+            }
+            hasher.combine(rawValue)
+        }
+
+        func compute<E: QueryEngine>(
+            with engine: E,
+            context: ExecutionContext
+        ) async throws -> Int {
+            switch self {
+                case HashProbe.parent:
+                    return try await engine.fetch(HashProbe.child, with: context)
+
+                case HashProbe.child:
+                    return rawValue
+            }
+        }
+    }
+
+    @Test("A cache hit without new reads reuses the stored dependencies")
+    func cachedReads() async throws {
+        let engine = ComposedEngine(
+            interceptorChain: InterceptorChain().memoizing(with: RedGreenInterceptor())
+        )
+        let query = HashProbe.parent
+        let expected = HashProbe.child.rawValue
+        #expect(try await engine.fetch(query, with: ExecutionContext.root) == expected)
+        let cached = try await HashProbe.$checkingCacheHit.withValue(true) {
+            try await engine.fetch(query, with: ExecutionContext.root)
+        }
+        #expect(cached == expected)
+    }
+
     @Test("A waiter retries an unverified read without recomputing the shared value")
     func sharedOpaqueResult() async throws {
         let state = GraphState()

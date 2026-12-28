@@ -372,7 +372,9 @@ public actor RedGreenInterceptor: MemoizingInterceptor {
             case Resolution.validated(let old):
                 // A wrapper can catch a failed read and return a different value.
                 value = old.value
-                dependencies = mergingReads(old.reads, frame.orderedReads)
+                dependencies = frame.reads.isEmpty
+                    ? old.reads
+                    : mergingReads(old.reads, frame.orderedReads)
                 previous = old
                 validated = !hasUnverifiedReads
         }
