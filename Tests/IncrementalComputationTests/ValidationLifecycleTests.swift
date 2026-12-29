@@ -104,6 +104,8 @@ struct ValidationLifecycleTests {
 
         let gate: TestGate
 
+        private var substitute: Int?
+
         init(
             incremental: RedGreenInterceptor,
             key: AnyQuery,
@@ -112,6 +114,11 @@ struct ValidationLifecycleTests {
             self.incremental = incremental
             self.key = key
             self.gate = gate
+            self.substitute = nil
+        }
+
+        func substituteOnce(value: Int) {
+            substitute = value
         }
 
         func beginEvaluation(
@@ -130,7 +137,13 @@ struct ValidationLifecycleTests {
             engine: any QueryEngine,
             next: QueryContinuation
         ) async throws -> any Sendable {
-            try await incremental.intercept(
+            if query == key,
+                let substitute
+            {
+                self.substitute = nil
+                return substitute
+            }
+            return try await incremental.intercept(
                 query: query,
                 context: context,
                 engine: engine,
@@ -153,6 +166,30 @@ struct ValidationLifecycleTests {
         func endEvaluation(context: ExecutionContext) async {
             await incremental.endEvaluation(context: context)
         }
+    }
+
+    @Test("A query reruns after a wrapper substitutes a different value for a cached input")
+    func rerunsAfterReadingSubstitutedInput() async throws {
+        let state = GraphState()
+        let input = Input(state: state)
+        let parity = Parity(state: state)
+        let incremental = RedGreenInterceptor()
+        let gate = TestGate()
+        await gate.release()
+        let wrapper = DelayingMemoizer(incremental: incremental, key: AnyQuery(input), gate: gate)
+        let engine = ComposedEngine(
+            interceptorChain: InterceptorChain()
+                .memoizing(with: wrapper)
+                .deduplicating(with: InFlightInterceptor())
+        )
+
+        #expect(try await engine.fetch(input, with: ExecutionContext.root) == 2)
+        await wrapper.substituteOnce(value: 3)
+        #expect(try await engine.fetch(parity, with: ExecutionContext.root) == false)
+
+        let other = Input(state: state, name: "unrelated")
+        try await incremental.update(invalidating: [AnyQuery(other)]) {}
+        #expect(try await engine.fetch(parity, with: ExecutionContext.root) == true)
     }
 
     @Test("Suspending admission cannot reorder dependency reads")

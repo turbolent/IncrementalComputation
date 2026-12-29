@@ -7,31 +7,34 @@ public enum RevisionUpdateError: Error, Equatable {
     case updateInProgress
 }
 
-/// Caches query results across external updates by validating their dependencies.
-/// Use one instance per engine and declare every external change through `update`.
-/// Queries must be deterministic within each revision.
-/// Callers fetch queries normally; the interceptor decides which bodies must execute.
+/// Reuses cached query results across revisions by checking their dependencies.
+/// Use one interceptor per engine and declare every external change through `update`.
+/// Queries must return consistent results within a revision.
 ///
-/// Each memo records when its value was last verified (`verifiedAt`) and last changed (`changedAt`).
-/// When recomputation returns an equal value, `verifiedAt` advances and `changedAt` stays unchanged.
-/// This is backdating: dependent queries can keep their cached results without executing again.
-/// For `Number -> IsEven -> Report`, changing `2` to `4` recomputes `IsEven` but skips the report body.
-/// Changing the input to `5` changes `IsEven`'s result, so the report executes too.
-/// Source queries can backdate as well, stopping validation before their immediate consumers execute.
+/// Each cache entry records when the engine last verified its value (`verifiedAt`)
+/// and when the value last changed (`changedAt`).
+/// By default, an equal result advances only `verifiedAt`.
+/// This rule, called backdating, lets callers reuse their results.
 ///
-/// Validation checks dependencies in fetch-start order and stops at the first change.
-/// Each successful execution replaces its dependency records, even when its result is equal.
-/// This removes obsolete branch dependencies.
-/// Dependency reads are finalized before another update can begin.
-/// Failed or cancelled executions publish no new memo.
-/// A subsequent fetch in a later revision reruns a parent that caught a failed dependency read.
-/// Cancellation aborts validation.
+/// For example, suppose `Report` reads `IsEven`, which reads `Number`.
+/// Changing `Number` from 2 to 4 reruns `IsEven`, but its answer stays true.
+/// The engine reuses `Report` because its input stayed the same.
+/// Changing `Number` to 5 changes the answer, so the engine reruns `Report` too.
 ///
-/// Results must be immutable snapshots, and `Query.valuesEqual` must account for everything dependents observe.
-/// A fetch that bypasses this interceptor can validate a memo only if its result compares equal.
-/// Without a comparer, dependents of shared in-flight results may execute again in a later revision.
-/// Old memos remain available for comparison; this interceptor does not evict them.
-/// See `Examples/Memoization/main.swift` for executable backdating and value-based key examples.
+/// The engine checks dependencies in the order their fetches began.
+/// It stops at the first change and runs the query again.
+/// Each successful computation replaces the query's dependencies,
+/// even when it returns the same result.
+/// If a fetch fails or the caller cancels it before publication, the previous entry survives.
+/// If a query catches a dependency's failure, the engine retries that query in the next revision.
+///
+/// Results must be immutable snapshots.
+/// `Query.valuesEqual` must compare everything a caller can observe.
+/// A wrapper or a waiting caller can bypass the memoizer.
+/// The engine reuses the caller's result across revisions only if the value it received
+/// compares equal to the cached value.
+///
+/// See `Examples/Memoization/main.swift` for examples of backdating and value-based keys.
 public actor RedGreenInterceptor: MemoizingInterceptor {
     /// A dependency read, ordered by fetch start, including failures caught by its parent.
     private struct Read: Sendable {
@@ -41,20 +44,18 @@ public actor RedGreenInterceptor: MemoizingInterceptor {
         /// The engine's sequence number for this read, used to recover fetch-start order.
         let order: UInt64
 
-        /// Whether a later revision must execute the parent rather than validate this read.
-        /// Cleared only when the read succeeds with a memo verified in the current revision.
-        /// A failed or unmemoized read cannot establish that its parent is unchanged.
-        var requiresExecution = true
+        /// The parent must run again unless this read yields a verified result.
+        var requiresExecution: Bool
     }
 
     /// The last successful result and the dependencies that produced it.
     private struct Memo: Sendable {
         /// The inner result returned to outer interceptors on a cache hit.
-        let value: any Sendable
+        let value: Sendable
 
         /// The final result seen by callers, used to compare executions for backdating.
         /// Outer interceptors may transform the inner result.
-        let observedValue: any Sendable
+        let observedValue: Sendable
 
         /// Latest revision in which the query was executed or its result validated.
         let verifiedAt: UInt64
@@ -65,19 +66,18 @@ public actor RedGreenInterceptor: MemoizingInterceptor {
         /// Computation dependencies and later hook reads, in fetch-start order.
         let reads: [Read]
 
-        /// Whether an explicit update requires execution even if dependencies are unchanged.
-        /// Unfetched queries have no memo and already have to execute.
-        var dirty = false
+        /// An explicit invalidation forces execution even if all dependencies stay the same.
+        var dirty: Bool
 
-        /// Whether a failed or unmemoized read prevents validation of this result and its dependents.
+        /// An unverified read forces this query and its dependents to run again.
         var requiresExecution: Bool {
-            reads.contains { $0.requiresExecution }
+            reads.contains(where: \.requiresExecution)
         }
     }
 
     /// An inner result awaiting the full interceptor chain's outcome before publication.
     private enum Resolution {
-        case computed(any Sendable)
+        case computed(Sendable)
         case validated(Memo)
     }
 
@@ -85,7 +85,7 @@ public actor RedGreenInterceptor: MemoizingInterceptor {
     private struct Frame {
         /// This invocation's dependency reads, keyed by each child's invocation ID.
         /// Distinct IDs keep parallel reads of the same query separate.
-        var reads: [UUID: Read] = [:]
+        var reads: [UUID: Read]
 
         /// The result to publish only if the complete fetch succeeds.
         /// Waiting callers and outer short-circuits never enter this interceptor's resolution.
@@ -93,7 +93,13 @@ public actor RedGreenInterceptor: MemoizingInterceptor {
 
         /// Whether a validation replay failed or returned without a reliable memo.
         /// Kept separate from semantic reads so validation cannot add dependency edges.
-        var validationFailed = false
+        var validationFailed: Bool
+
+        init() {
+            self.reads = [:]
+            self.resolution = nil
+            self.validationFailed = false
+        }
 
         /// Collected reads sorted by fetch start, regardless of hook or completion order.
         var orderedReads: [Read] {
@@ -102,49 +108,70 @@ public actor RedGreenInterceptor: MemoizingInterceptor {
     }
 
     /// Cached values and validation records by query, including explicitly dirtied memos.
-    private var memos: [AnyQuery: Memo] = [:]
+    private var memos: [AnyQuery: Memo]
 
     /// Dependency collection and pending results for each fetch attempt through completion.
     /// A nonempty dictionary prevents external updates.
-    private var frames: [UUID: Frame] = [:]
+    private var frames: [UUID: Frame]
 
     /// Whether an admitted external update is running and new evaluations must be rejected.
-    private var updating = false
+    private var updating: Bool
 
     /// Current revision, advanced once after each admitted update, even when its body throws.
-    private(set) var revision: UInt64 = 1
+    private(set) var revision: UInt64
 
+    /// Whether an equal result keeps its previous change revision.
+    private let backdating: Bool
+
+    /// Reuses dependent results when a recomputed value compares equal.
     public init() {
+        self.init(backdating: true)
     }
 
-    /// Mutates external inputs while no evaluations are active.
-    /// Rejects new evaluations until the body finishes, then advances the revision
-    /// once and invalidates the declared queries.
-    /// This also happens if the body throws,
-    /// because the body may have changed some external state before failing.
-    /// - Parameters:
-    ///   - queries: At least one query whose external data may change; ignores duplicate keys
-    ///   - body: The asynchronous mutation to perform after admission
-    /// - Returns: The mutation body's result
-    /// - Throws: `RevisionUpdateError` if admission fails, or `CancellationError` if
-    ///   cancelled before admission.
-    ///   Neither invokes the body.
-    ///   Rethrows the body's
-    ///   original error after invalidating the declared queries.
+    /// Controls whether equal results stop invalidation.
+    /// Pass `false` to rerun dependents whenever the engine recomputes a dependency.
+    public init(backdating: Bool) {
+        self.init(backdating: backdating, memos: [:], revision: 1)
+    }
+
+    private init(backdating: Bool, memos: [AnyQuery: Memo], revision: UInt64) {
+        self.backdating = backdating
+        self.memos = memos
+        self.revision = revision
+        self.frames = [:]
+        self.updating = false
+    }
+
+    /// Starts a new cache with the committed results, dependencies, and pending invalidations.
+    /// Active computations and waiting callers stay with the original engine.
     ///
-    /// Your code owns and mutates the external data:
+    /// Fork before changing inputs.
+    /// Use a separate engine with the same query semantics and its own deduplicator.
+    /// Isolate the old tasks' writes before calling `update` on the copy.
+    public func fork() throws -> RedGreenInterceptor {
+        guard !updating else {
+            throw RevisionUpdateError.updateInProgress
+        }
+        return RedGreenInterceptor(backdating: backdating, memos: memos, revision: revision)
+    }
+
+    /// Changes external inputs and marks the listed queries for recomputation.
+    /// The next fetch checks dependencies and runs any queries that need fresh results.
+    /// Even if the body throws, the engine advances the revision and invalidates the queries
+    /// because the body may have changed some inputs.
+    ///
+    /// Supply at least one key.
+    /// An empty list, an active evaluation, or another update causes a `RevisionUpdateError`.
+    /// Cancellation before admission throws `CancellationError` without running the body.
+    /// Fetches and nested updates during the body throw `RevisionUpdateError.updateInProgress`.
+    ///
+    /// This example changes a number and invalidates the query that reads it.
     ///
     /// ```swift
     /// try await incremental.update(invalidating: [AnyQuery(sourceQuery)]) {
     ///     await sourceStore.setNumber(4)
     /// }
     /// ```
-    ///
-    /// The next fetch performs validation and computation; `update` does not evaluate queries.
-    /// Declaring a derived query forces its body to execute too.
-    /// Active evaluations, including completion callbacks, reject an update before its body runs.
-    /// Fetches and nested updates during the body throw `RevisionUpdateError.updateInProgress`.
-    /// Do not fetch through the engine from the mutation body.
     public func update<T: Sendable>(
         invalidating queries: [AnyQuery],
         body: @Sendable () async throws -> T
@@ -162,7 +189,7 @@ public actor RedGreenInterceptor: MemoizingInterceptor {
         updating = true
         defer {
             revision += 1
-            for query in Set(queries) {
+            for query in queries {
                 memos[query]?.dirty = true
             }
             updating = false
@@ -176,13 +203,16 @@ public actor RedGreenInterceptor: MemoizingInterceptor {
     ) async throws {
         let id = context.invocationID!
         frames[id] = Frame()
-        // Admission hooks may suspend, so these hooks can arrive out of order.
-        // Keep the engine's fetch-start order and sort when publishing the memo.
-        // Validation replays check old edges; they must not add new edges to the caller.
-        if !context.isValidationRead, let parent = context.parentInvocationID {
+
+        // Hooks can suspend, so record the order in which fetches began.
+        // Validation checks existing dependencies without adding new ones.
+        if !context.isValidationRead,
+            let parent = context.parentInvocationID
+        {
             frames[parent]?.reads[id] = Read(
                 query: query,
-                order: context.fetchOrder
+                order: context.fetchOrder,
+                requiresExecution: true
             )
         }
         guard !updating else {
@@ -197,36 +227,38 @@ public actor RedGreenInterceptor: MemoizingInterceptor {
     public func intercept(
         query: AnyQuery,
         context: ExecutionContext,
-        engine: any QueryEngine,
+        engine: QueryEngine,
         next: QueryContinuation
-    ) async throws -> any Sendable {
+    ) async throws -> Sendable {
         try Task.checkCancellation()
         let id = context.invocationID!
         let old = memos[query]
-        if let old, old.verifiedAt == revision {
-            frames[id]?.resolution = .validated(old)
+        if let old,
+            old.verifiedAt == revision
+        {
+            frames[id]?.resolution = Resolution.validated(old)
             return old.value
         }
 
-        // Explicitly dirtied queries must execute.
-        // Otherwise validate old reads before deciding whether to execute the body.
-        if let old, !old.dirty,
-           try await dependenciesUnchanged(old, engine: engine, context: context) {
+        if let old,
+            !old.dirty,
+            try await dependenciesUnchanged(in: old, engine: engine, context: context)
+        {
             try Task.checkCancellation()
-            frames[id]?.resolution = .validated(old)
+            frames[id]?.resolution = Resolution.validated(old)
             return old.value
         }
 
         let value = try await next()
         try Task.checkCancellation()
-        frames[id]?.resolution = .computed(value)
+        frames[id]?.resolution = Resolution.computed(value)
         return value
     }
 
-    /// Stops at the first changed or failed dependency before visiting an obsolete branch.
+    /// Checks dependencies in fetch order and stops at the first change or failure.
     private func dependenciesUnchanged(
-        _ memo: Memo,
-        engine: any QueryEngine,
+        in memo: Memo,
+        engine: QueryEngine,
         context: ExecutionContext
     ) async throws -> Bool {
         for read in memo.reads {
@@ -247,13 +279,14 @@ public actor RedGreenInterceptor: MemoizingInterceptor {
                 // Execute the parent so its body can handle this dependency error.
                 return false
             }
-            // Compare against the parent's last verification, which may be several revisions old.
-            // Backdating lets an equal result pass this check.
+
+            // An equal result retains its change revision even if the engine recomputed it.
             guard frames[context.invocationID!]?.validationFailed == false,
-                  let dependency = memos[read.query],
-                  dependency.verifiedAt == revision,
-                  !dependency.requiresExecution,
-                  dependency.changedAt <= memo.verifiedAt else {
+                let dependency = memos[read.query],
+                dependency.verifiedAt == revision,
+                !dependency.requiresExecution,
+                dependency.changedAt <= memo.verifiedAt
+            else {
                 return false
             }
         }
@@ -266,61 +299,46 @@ public actor RedGreenInterceptor: MemoizingInterceptor {
         context: ExecutionContext
     ) async {
         let id = context.invocationID!
-        guard case .success(let observedValue) = result, let frame = frames[id] else {
+        guard case QueryResult.success(let observedValue) = result,
+            let frame = frames[id]
+        else {
             // Failed reads retain requiresExecution, even when the parent catches the error.
             // Rerun that parent in a later revision so its body can handle the error again.
-            if context.isValidationRead, let parent = context.parentInvocationID {
+            if context.isValidationRead,
+                let parent = context.parentInvocationID
+            {
                 frames[parent]?.validationFailed = true
             }
             return
         }
+
+        let hasUnverifiedReads = frame.reads.values.contains(where: \.requiresExecution)
         if let resolution = frame.resolution {
-            let value: any Sendable
-            let changedAt: UInt64
-            let reads: [Read]
-            switch resolution {
-            case .computed(let computed):
-                value = computed
-                changedAt = revisionOfChange(query, value: observedValue, previous: memos[query])
-                // Replace dependencies even for an equal result: execution may switch branches.
-                reads = frame.orderedReads
-            case .validated(let old):
-                value = old.value
-                // Unchanged dependencies prove the result unchanged without comparing it again.
-                // A fresh failed read can produce a different fallback in an outer hook.
-                if frame.reads.values.contains(where: { $0.requiresExecution }) {
-                    changedAt = revisionOfChange(query, value: observedValue, previous: old)
-                } else {
-                    changedAt = old.changedAt
-                }
-                // Keep the skipped computation's reads and any new reads from outer hooks.
-                reads = mergingReads(old.reads, frame.orderedReads)
-            }
-            // Publish only after the entire chain succeeds.
-            // Failed duplicates cannot overwrite another invocation's committed memo.
-            memos[query] = Memo(
-                value: value,
+            memos[query] = makeMemo(
+                query: query,
+                resolution: resolution,
                 observedValue: observedValue,
-                verifiedAt: revision,
-                changedAt: changedAt,
-                reads: reads
+                frame: frame,
+                hasUnverifiedReads: hasUnverifiedReads
             )
         }
-        // A caught failure can return a fallback even when an earlier invocation committed a memo.
-        // Propagate uncertainty through dependents so a later revision retries their bodies.
+
         guard let parent = context.parentInvocationID else {
             return
         }
-        // A waiter or outer short-circuit must actually return the committed memo's value.
-        // Without a comparer, retry its caller in a later revision instead of guessing.
+
+        // A waiter and a wrapper that substitutes a value both skip resolution.
+        // Verify what the caller received before trusting another invocation's memo.
         var reliable = false
-        if let memo = memos[query],
-           memo.verifiedAt == revision,
-           !memo.requiresExecution,
-           !frame.reads.values.contains(where: { $0.requiresExecution }) {
+        if !hasUnverifiedReads,
+            let memo = memos[query],
+            memo.verifiedAt == revision,
+            !memo.requiresExecution
+        {
             reliable = frame.resolution != nil
                 || (!frame.validationFailed && query.valuesEqual(memo.observedValue, observedValue))
         }
+
         if context.isValidationRead {
             if !reliable {
                 frames[parent]?.validationFailed = true
@@ -330,16 +348,54 @@ public actor RedGreenInterceptor: MemoizingInterceptor {
         }
     }
 
-    /// Compares what callers observe, including outer transformations and caught failures.
-    private func revisionOfChange(
-        _ query: AnyQuery,
-        value: any Sendable,
-        previous: Memo?
-    ) -> UInt64 {
-        if let previous, query.valuesEqual(previous.observedValue, value) {
-            return previous.changedAt
+    /// Records the result that callers saw and the reads that produced it.
+    private func makeMemo(
+        query: AnyQuery,
+        resolution: Resolution,
+        observedValue: Sendable,
+        frame: Frame,
+        hasUnverifiedReads: Bool
+    ) -> Memo {
+        let value: Sendable
+        let dependencies: [Read]
+        let previous: Memo?
+        let validated: Bool
+
+        switch resolution {
+            case Resolution.computed(let computed):
+                // A query can switch branches and still return the same value.
+                value = computed
+                dependencies = frame.orderedReads
+                previous = memos[query]
+                validated = false
+
+            case Resolution.validated(let old):
+                // A wrapper can catch a failed read and return a different value.
+                value = old.value
+                dependencies = frame.reads.isEmpty
+                    ? old.reads
+                    : mergingReads(old.reads, frame.orderedReads)
+                previous = old
+                validated = !hasUnverifiedReads
         }
-        return revision
+
+        let changedAt: UInt64
+        if let previous,
+            validated || (backdating && query.valuesEqual(previous.observedValue, observedValue))
+        {
+            changedAt = previous.changedAt
+        } else {
+            changedAt = revision
+        }
+
+        return Memo(
+            value: value,
+            observedValue: observedValue,
+            verifiedAt: revision,
+            changedAt: changedAt,
+            reads: dependencies,
+            dirty: false
+        )
     }
 
     /// Combines cached computation reads with current hook reads without accumulating duplicates.
@@ -360,7 +416,7 @@ public actor RedGreenInterceptor: MemoizingInterceptor {
         frames.removeValue(forKey: context.invocationID!)
     }
 
-    // Internal diagnostics for tests; memo values and dependency records stay private.
+    /// Reports a cached result's verification and change revisions for tests.
     func memoRevisions(for key: AnyQuery) -> (verifiedAt: UInt64, changedAt: UInt64)? {
         guard let memo = memos[key] else {
             return nil

@@ -61,23 +61,27 @@ struct RedGreenInterceptorTests {
         #expect(await state.count("report") == 2)
     }
 
-    @Test("Equal input writes backdate before running intermediate queries")
-    func equalInput() async throws {
+    @Test("Backdating lets callers reuse results after an equal write", arguments: [false, true])
+    func equalInput(backdating: Bool) async throws {
         let state = GraphState()
-        let incremental = RedGreenInterceptor()
+        let incremental = RedGreenInterceptor(backdating: backdating)
         let engine = ComposedEngine(
             interceptorChain: InterceptorChain()
                 .memoizing(with: incremental)
         )
-        _ = try await engine.fetch(Report(state: state), with: .root)
+        let report = Report(state: state)
+        #expect(try await engine.fetch(report, with: ExecutionContext.root) == "even")
+
         let key = AnyQuery(Input(state: state))
         try await incremental.update(invalidating: [key, key]) {
             await state.set("number", 2)
         }
-        _ = try await engine.fetch(Report(state: state), with: .root)
+
+        let expectedExecutions = backdating ? 1 : 2
+        #expect(try await engine.fetch(report, with: ExecutionContext.root) == "even")
         #expect(await state.count("input:number") == 2)
-        #expect(await state.count("parity") == 1)
-        #expect(await state.count("report") == 1)
+        #expect(await state.count("parity") == expectedExecutions)
+        #expect(await state.count("report") == expectedExecutions)
         #expect(await incremental.revision == 2)
     }
 
@@ -122,7 +126,8 @@ struct RedGreenInterceptorTests {
             with engine: E,
             context: ExecutionContext
         ) async throws -> Opaque {
-            Opaque(number: try await engine.fetch(Input(state: state), with: context))
+            await state.record("opaque")
+            return Opaque(number: try await engine.fetch(Input(state: state), with: context))
         }
     }
     struct OpaqueConsumer: Query {
@@ -156,6 +161,132 @@ struct RedGreenInterceptorTests {
             await state.record("customConsumer")
             return try await engine.fetch(CustomQuery(state: state), with: context).number
         }
+    }
+
+    private enum HashProbe: Int, Query {
+        case parent
+        case child
+
+        @TaskLocal static var checkingCacheHit: Bool?
+
+        func hash(into hasher: inout Hasher) {
+            if self == HashProbe.child && HashProbe.checkingCacheHit == true {
+                Issue.record("A cache hit rehashed the child query")
+            }
+            hasher.combine(rawValue)
+        }
+
+        func compute<E: QueryEngine>(
+            with engine: E,
+            context: ExecutionContext
+        ) async throws -> Int {
+            switch self {
+                case HashProbe.parent:
+                    return try await engine.fetch(HashProbe.child, with: context)
+
+                case HashProbe.child:
+                    return rawValue
+            }
+        }
+    }
+
+    @Test("A cache hit without new reads reuses the stored dependencies")
+    func cachedReads() async throws {
+        let engine = ComposedEngine(
+            interceptorChain: InterceptorChain().memoizing(with: RedGreenInterceptor())
+        )
+        let query = HashProbe.parent
+        let expected = HashProbe.child.rawValue
+        #expect(try await engine.fetch(query, with: ExecutionContext.root) == expected)
+        let cached = try await HashProbe.$checkingCacheHit.withValue(true) {
+            try await engine.fetch(query, with: ExecutionContext.root)
+        }
+        #expect(cached == expected)
+    }
+
+    @Test("A waiter retries an unverified read without recomputing the shared value")
+    func sharedOpaqueResult() async throws {
+        let state = GraphState()
+        let gate = TestGate()
+        await state.gate("number", gate)
+        let incremental = RedGreenInterceptor()
+        let flight = InFlightInterceptor()
+        let engine = ComposedEngine(
+            interceptorChain: InterceptorChain()
+                .memoizing(with: incremental)
+                .deduplicating(with: flight)
+        )
+
+        async let producer = engine.fetch(OpaqueQuery(state: state), with: ExecutionContext.root)
+        await gate.waitForArrivals()
+        let consumer = OpaqueConsumer(state: state)
+        async let waiter = engine.fetch(consumer, with: ExecutionContext.root)
+
+        while await flight.waiterCount == 0 {
+            try Task.checkCancellation()
+            await Task.yield()
+        }
+
+        await gate.release()
+        let produced = try await producer
+        let consumed = try await waiter
+        #expect(produced.number == 2)
+        #expect(consumed == 2)
+        #expect(await state.count("opaque") == 1)
+        #expect(await state.count("opaqueConsumer") == 1)
+
+        let unrelated = Input(state: state, name: "unrelated")
+        try await incremental.update(invalidating: [AnyQuery(unrelated)]) {}
+        #expect(try await engine.fetch(consumer, with: ExecutionContext.root) == 2)
+        #expect(await state.count("opaque") == 1)
+        #expect(await state.count("opaqueConsumer") == 2)
+
+        try await incremental.update(invalidating: [AnyQuery(Input(state: state))]) {
+            await state.set("number", 3)
+        }
+        #expect(try await engine.fetch(consumer, with: ExecutionContext.root) == 3)
+        #expect(await state.count("opaque") == 2)
+        #expect(await state.count("opaqueConsumer") == 3)
+    }
+
+    @Test("A fork copies completed results and pending invalidations")
+    func fork() async throws {
+        let state = GraphState()
+        let cache = RedGreenInterceptor()
+        let old = ComposedEngine(interceptorChain: InterceptorChain().memoizing(with: cache))
+        let number = OpaqueQuery(state: state)
+        let other = Input(state: state, name: "unrelated")
+        #expect(try await old.fetch(number, with: ExecutionContext.root).number == 2)
+        #expect(try await old.fetch(other, with: ExecutionContext.root) == 0)
+
+        let input = Input(state: state)
+        try await cache.update(invalidating: [AnyQuery(number), AnyQuery(input)]) {
+            await state.set("number", 4)
+        }
+
+        let gate = TestGate()
+        await state.gate("number", gate)
+        let pending = Task {
+            try await old.fetch(number, with: ExecutionContext.root)
+        }
+        await gate.waitForArrivals()
+
+        let copy = try await cache.fork()
+        let next = ComposedEngine(interceptorChain: InterceptorChain().memoizing(with: copy))
+        await state.gate("number", nil)
+
+        #expect(await state.count("input:number") == 2)
+        #expect(try await next.fetch(number, with: ExecutionContext.root).number == 4)
+        #expect(try await next.fetch(other, with: ExecutionContext.root) == 0)
+        #expect(await state.count("input:unrelated") == 1)
+
+        pending.cancel()
+        await gate.release()
+        await #expect(throws: CancellationError.self) {
+            try await pending.value
+        }
+        #expect(try await next.fetch(number, with: ExecutionContext.root).number == 4)
+        #expect(await state.count("input:number") == 3)
     }
 
     @Test("Default comparison is conservative and custom equality backdates")
@@ -237,6 +368,9 @@ struct RedGreenInterceptorTests {
             }
         }
         await updateGate.waitForArrivals()
+        await #expect(throws: RevisionUpdateError.updateInProgress) {
+            try await incremental.fork()
+        }
         await #expect(throws: RevisionUpdateError.updateInProgress) {
             try await engine.fetch(input, with: .root)
         }
